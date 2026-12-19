@@ -1,0 +1,32 @@
+# ── Build output ──────────────────────────────────────────────────────────────
+target/
+dist/
+build/
+coverage/
+node_modules/
+*.class
+
+# ── Local configuration & secrets (never commit) ──────────────────────────────
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+secrets/
+.oci/
+
+# ── Logs & runtime data ───────────────────────────────────────────────────────
+logs/
+*.log
+
+# ── IDEs & OS ─────────────────────────────────────────────────────────────────
+.idea/
+*.iml
+.vscode/
+.DS_Store
+
+# ── Python (simulator) ────────────────────────────────────────────────────────
+__pycache__/
+*.py[cod]
+.venv/
