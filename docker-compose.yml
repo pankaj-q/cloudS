@@ -1,4 +1,4 @@
-name: ${COMPOSE_PROJECT_NAME:-instanceguard}
+name: ${COMPOSE_PROJECT_NAME:-cloudS}
 
 # Local development infrastructure. Production adds deploy/oci/compose.prod.yml as an override.
 # Every value comes from .env (copy from .env.example); never hard-code secrets here.

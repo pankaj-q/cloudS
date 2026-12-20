@@ -9,7 +9,7 @@
 #   make test     — run Maven verify across all modules
 #   make lint     — run frontend lint/typecheck
 
-COMPOSE_PROJECT_NAME=instanceguard
+COMPOSE_PROJECT_NAME=cloudS
 COMPOSE_FILE=docker-compose.yml
 
 .PHONY: up down logs demo smoke reset test lint help
