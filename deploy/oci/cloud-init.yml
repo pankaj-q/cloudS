@@ -1,0 +1,60 @@
+# OCI Always Free Cloud-Init Configuration
+# This script runs on first boot of the OCI VM to prepare the environment.
+# It is executed as the ubuntu user via the cloud-init metadata script.
+
+# -------------------------------------------------------
+# 1. Install Docker and Docker Compose (if not already)
+# -------------------------------------------------------
+apt-get update
+apt-get install -y apt-transport-https ca-certificates curl gnupg2 software-properties-common
+curl -fsSL https://download.docker.com/linux/ubuntu/gpg | apt-key add -
+add-apt-repository "deb [arch=amd64] https://download.docker.com/linux/ubuntu $(lsb_release -cs) stable"
+apt-get update
+apt-get install -y docker.io docker-compose-plugin
+
+# Start and enable Docker
+systemctl enable docker
+systemctl start docker
+
+# Add ubuntu user to docker group so docker commands work without sudo
+usermod -aG docker ubuntu
+
+# -------------------------------------------------------
+# 2. Pull required Docker images (warm cache)
+# -------------------------------------------------------
+docker pull postgres:17-alpine
+docker pull rabbitmq:4.4-management-alpine
+docker pull flyway/flyway:12.4.0-alpine
+
+# -------------------------------------------------------
+# 2. Clone the InstanceGuard repository
+# -------------------------------------------------------
+git clone https://github.com/pankaj-q/cloudS.git /opt/instanceguard
+cd /opt/instanceguard
+
+# -------------------------------------------------------
+# 3. Configure environment (copy .env.example -> .env)
+# -------------------------------------------------------
+cp .env.example .env
+# Note: User must edit .env and set all "change-me" values before running docker compose.
+
+# -------------------------------------------------------
+# 4. Run initial Flyway migration
+# -------------------------------------------------------
+cd /opt/instanceguard
+./mvnw -B -pl platform/db-migrations -am flyway:migrate
+
+# -------------------------------------------------------
+# 5. Start the Docker Compose stack
+# -------------------------------------------------------
+docker compose up -d --build
+
+# -------------------------------------------------------
+# 6. Verify health
+# -------------------------------------------------------
+sleep 30
+docker compose ps
+echo "=== InstanceGuard is now running ==="
+echo "Dashboard: http://<VM_EXTERNAL_IP>:8080"
+echo "Problem API: http://<VM_EXTERNAL_IP>:8083"
+echo "Login: POST /api/v1/auth/login (admin / viewer credentials from .env)"

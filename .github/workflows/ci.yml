@@ -1,0 +1,78 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  build-test:
+    name: Build & Test
+    runs-on: ubuntu-latest
+    containers:
+      - docker://eclipse-temurin:21-jre-alpine
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up Maven
+        uses: actions/setup-java@v3
+        with:
+          distribution: temurin
+          java-version: '21'
+          cache: maven
+
+      - name: Cache Maven repository
+        uses: actions/cache@v3
+        with:
+          path: ~/.m2
+          key: maven-${{ runner.os }}-${{ hashFiles('**/pom.xml') }}
+          restore-keys: |
+            maven-${{ runner.os }}-
+
+      - name: Resolve dependencies (offline first)
+        run: ./mvnw -B -pl . dependency:resolve -am
+
+      - name: Run unit & integration tests
+        run: ./mvnw -B verify
+
+      - name. Upload test reports
+        if: always()
+        uses: actions/upload-artifact@v3
+        with:
+          name: surefire-reports
+          path: **/surefire-reports/**
+
+  # Docker image build for problem-api only (other services use compose)
+  docker-image:
+    name: Build Docker Image
+    needs: build-test
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GHCR_TOKEN }}
+
+      - name: Build and push Docker image
+        uses: docker/build-push-action@v5
+        with:
+          context: .
+          push: true
+          tags: |
+            ghcr.io/${{ github.repository_owner }}/instanceguard:latest
+            ghcr.io/${{ github.repository_owner }}/instanceguard:${{ github.sha }}
+          platforms: |
+            linux/amd64
+            linux/arm64
+          cache-from: type=registry,ref=ghcr.io/${{ github.repository_owner }}/instanceguard/cache
+          cache-to: type=registry,ref=ghcr.io/${{ github.repository_owner }}/instanceguard/cache,mode=max
