@@ -1,7 +1,13 @@
-name: ${COMPOSE_PROJECT_NAME:-cloudS}
+name: ${COMPOSE_PROJECT_NAME:-clouds}
 
-# Local development infrastructure. Production adds deploy/oci/compose.prod.yml as an override.
-# Every value comes from .env (copy from .env.example); never hard-code secrets here.
+# Local development infrastructure for InstanceGuard.
+# Data tier (PostgreSQL, RabbitMQ) + gateway (dashboard SPA + /api proxy).
+# Application services (ingestion, detector, problem-api) are run via Maven:
+#   make spring-boot-run-ingestion
+#   make spring-boot-run-detector
+#   make spring-boot-run-problem-api
+#
+# Press Ctrl+C to stop; find logs with: make logs
 
 services:
   postgres:
@@ -9,7 +15,7 @@ services:
     environment:
       POSTGRES_DB: ${POSTGRES_DB:-instanceguard}
       POSTGRES_USER: ${POSTGRES_USER:-instanceguard}
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-change-me-postgres-password}
     ports:
       - "${POSTGRES_HOST_PORT:-5432}:5432"
     volumes:
@@ -27,7 +33,7 @@ services:
     image: rabbitmq:4.4-management-alpine
     environment:
       RABBITMQ_DEFAULT_USER: ${RABBITMQ_USER:-instanceguard}
-      RABBITMQ_DEFAULT_PASS: ${RABBITMQ_PASSWORD:?RABBITMQ_PASSWORD is required}
+      RABBITMQ_DEFAULT_PASS: ${RABBITMQ_PASSWORD:-change-me-rabbitmq-password}
     ports:
       - "${RABBITMQ_HOST_PORT:-5672}:5672"
       - "${RABBITMQ_MANAGEMENT_HOST_PORT:-15672}:15672"
@@ -42,14 +48,13 @@ services:
     networks:
       - backend
 
-  # One-shot schema deployment. Runs the same Flyway SQL that the migration tests verify,
-  # using the official Flyway CLI image (no custom runner code to maintain).
+  # One-shot schema deployment. Runs the same Flyway SQL that the migration tests verify.
   migrate:
     image: flyway/flyway:12.4.0-alpine
     command:
       - -url=jdbc:postgresql://postgres:5432/${POSTGRES_DB:-instanceguard}
       - -user=${POSTGRES_USER:-instanceguard}
-      - -password=${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required}
+      - -password=${POSTGRES_PASSWORD:-change-me-postgres-password}
       - -locations=filesystem:/flyway/sql
       - -connectRetries=10
       - migrate
@@ -62,110 +67,12 @@ services:
     networks:
       - backend
 
-  ingestion-service:
-    build: ./services/ingestion-service
-    container_name: ingestion-service
-    ports:
-      - "${INGESTION_HOST_PORT:-8081}:8081"
-    environment:
-      - SPRING_DATASOURCE_URL=jdbc:postgresql://postgres:5432/instanceguard
-      - SPRING_DATASOURCE_USERNAME=${SPRING_DATASOURCE_USERNAME:-instanceguard}
-      - SPRING_DATASOURCE_PASSWORD=${SPRING_DATASOURCE_PASSWORD:-instanceguard}
-      - SPRING_RABBITMQ_HOST=rabbitmq
-      - SPRING_RABBITMQ_PORT=5672
-      - SECURITY_JWT_SECRET=${JWT_SECRET:-change-me-base64-secret-at-least-32-bytes-long}
-      - JWT_TTL=${JWT_TTL:-PT1H}
-      - INGESTION_BASE_URL=http://ingestion-service:8081
-    depends_on:
-      postgres:
-        condition: service_healthy
-      rabbitmq:
-        condition: service_healthy
-    networks:
-      - backend
-    healthcheck:
-      test: ["CMD", "curl", "-f", "http://localhost:8081/actuator/health/liveness"]
-      interval: 30s
-      timeout: 10s
-      retries: 3
-      start_period: 10s
-
-  detector-service:
-    build: ./services/detector-service
-    container_name: detector-service
-    ports:
-      - "${DETECTOR_HOST_PORT:-8082}:8082"
-    environment:
-      - SPRING_DATASOURCE_URL=jdbc:postgresql://postgres:5432/instanceguard
-      - SPRING_DATASOURCE_USERNAME=${SPRING_DATASOURCE_USERNAME:-instanceguard}
-      - SPRING_DATASOURCE_PASSWORD=${SPRING_DATASOURCE_PASSWORD:-instanceguard}
-      - SPRING_RABBITMQ_HOST=rabbitmq
-      - SPRING_RABBITMQ_PORT=5672
-      - SECURITY_JWT_SECRET=${JWT_SECRET:-change-me-base64-secret-at-least-32-bytes-long}
-    depends_on:
-      postgres:
-        condition: service_healthy
-      rabbitmq:
-        condition: service_healthy
-      ingestion-service:
-        condition: service_healthy
-    networks:
-      - backend
-    healthcheck:
-      test: ["CMD", "curl", "-f", "http://localhost:8082/actuator/health/liveness"]
-      interval: 30s
-      timeout: 10s
-      retries: 3
-      start_period: 10s
-
-  problem-api:
-    build: ./services/problem-api
-    container_name: problem-api
-    ports:
-      - "${PROBLEM_API_HOST_PORT:-8083}:8083"
-    environment:
-      - SPRING_DATASOURCE_URL=jdbc:postgresql://postgres:5432/instanceguard
-      - SPRING_DATASOURCE_USERNAME=${SPRING_DATASOURCE_USERNAME:-instanceguard}
-      - SPRING_DATASOURCE_PASSWORD=${SPRING_DATASOURCE_PASSWORD:-instanceguard}
-      - SECURITY_JWT_SECRET=${JWT_SECRET:-change-me-base64-secret-at-least-32-bytes-long}
-      - JWT_ISSUER=${JWT_ISSUER:-instanceguard}
-      - JWT_TTL=${JWT_TTL:-PT1H}
-      - INGESTION_BASE_URL=http://ingestion-service:8081
-      - SEED_ADMIN_USERNAME=${SEED_ADMIN_USERNAME:-admin}
-      - SEED_ADMIN_PASSWORD=${SEED_ADMIN_PASSWORD:-change-me-admin-password}
-      - SEED_VIEWER_USERNAME=${SEED_VIEWER_USERNAME:-viewer}
-      - SEED_VIEWER_PASSWORD=${SEED_VIEWER_PASSWORD:-change-me-viewer-password}
-      - SEED_AGENT_USERNAME=${SEED_AGENT_USERNAME:-agent}
-      - SEED_AGENT_PASSWORD=${SEED_AGENT_PASSWORD:-change-me-agent-password}
-    depends_on:
-      postgres:
-        condition: service_healthy
-      ingestion-service:
-        condition: service_healthy
-    networks:
-      - backend
-    healthcheck:
-      test: ["CMD", "curl", "-f", "http://localhost:8083/actuator/health/liveness"]
-      interval: 30s
-      timeout: 10s
-      retries: 3
-      start_period: 10s
-
-  # Dashboard + gateway served by nginx
-  # In development, the dashboard Vite dev server runs; in production, nginx serves the SPA.
-  gateway:
-    image: nginx:alpine
-    container_name: gateway
-    ports:
-      - "${GATEWAY_HTTP_HOST_PORT:-8080}:80"
-    volumes:
-      - ./dashboard:/usr/share/nginx/html:ro
-      - ./docker/gateway/nginx.conf:/etc/nginx/conf.d/default.conf:ro
-    depends_on:
-      problem-api:
-        condition: service_healthy
-    networks:
-      - backend
+# Application services are run via Maven targets:
+#   make spring-boot-run-ingestion
+#   make spring-boot-run-detector
+#   make spring-boot-run-problem-api
+# The dashboard (React+TS claymorphism) is developed locally with:
+#   cd dashboard && npm run dev   (Vite dev server, proxy http://localhost:8083)
 
 volumes:
   postgres-data:
