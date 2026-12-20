@@ -1,0 +1,49 @@
+/* Root layout component */
+.clay-header {
+  @apply clay-inset border-b border-clay-border border-t-0 mb-6;
+}
+
+.clay-nav-pill {
+  @apply clay-pill inline-block mx-2 py-1 px-3 text-sm font-medium transition-all hover:clay-pressed active:clay-pressed;
+}
+
+.clay-summary-card {
+  @apply clay-card mb-4;
+}
+
+.clay-table {
+  @apply w-full border-collapse border-clay-border;
+}
+
+.clay-table th {
+  @apply clay-inset py-3 text-left text-sm text-clay-ink-muted font-medium border-b border-clay-border;
+}
+
+.clay-table td {
+  @apply clay-inset py-4 text-sm text-clay-ink;
+  border-bottom: 1px solid var(--clay-border);
+}
+
+.clay-table tbody tr:hover {
+  @apply clay-pressed;
+}
+
+.clay-severity-badge {
+  @apply inline-block px-2 py-1 text-xxs font-medium clay-pill;
+}
+
+.clay-status-badge {
+  @apply inline-block px-2 py-1 text-xxs font-medium clay-pill;
+}
+
+.clay-action-button {
+  @apply clay-button w-full;
+}
+
+.clay-table-loading {
+  @apply p-8 text-clay-ink-muted text-center;
+}
+
+.clay-empty-state {
+  @apply clay-inset p-12 text-center text-clay-ink-muted;
+}

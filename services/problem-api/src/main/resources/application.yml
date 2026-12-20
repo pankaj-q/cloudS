@@ -1,18 +1,80 @@
 spring:
   application:
     name: problem-api
+  datasource:
+    url: ${SPRING_DATASOURCE_URL:jdbc:postgresql://localhost:5432/instanceguard}
+    username: ${SPRING_DATASOURCE_USERNAME:instanceguard}
+    password: ${SPRING_DATASOURCE_PASSWORD:instanceguard}
+    hikari:
+      maximum-pool-size: 10
+      minimum-idle: 2
+      connection-timeout: 5000
 
 server:
-  port: 8083
+  port: ${PROBLEM_API_PORT:8083}
   shutdown: graceful
+  error:
+    include-message: never
+    include-stacktrace: never
+    include-exception: false
+
+security:
+  jwt:
+    # Shared HS256 key material (at least 32 bytes). Supplied via environment; never committed.
+    secret: ${JWT_SECRET}
+    issuer: ${JWT_ISSUER:instanceguard}
+    ttl: ${JWT_TTL:PT1H}
+
+app:
+  ingestion:
+    base-url: ${INGESTION_BASE_URL:http://localhost:8081}
+    connect-timeout: 1s
+    read-timeout: 2s
+    retry-max-attempts: 3
+    retry-wait-duration: 200ms
+    retry-multiplier: 2.0
+    retry-jitter-factor: 0.2
+    circuit-breaker-sliding-window-size: 10
+    circuit-breaker-minimum-calls: 10
+    circuit-breaker-failure-rate-threshold: 50
+    circuit-breaker-open-duration: 10s
+    circuit-breaker-half-open-calls: 3
+  seed:
+    # Used only when auth.users is empty on start; see .env.example.
+    admin:
+      username: ${SEED_ADMIN_USERNAME:}
+      password: ${SEED_ADMIN_PASSWORD:}
+    viewer:
+      username: ${SEED_VIEWER_USERNAME:}
+      password: ${SEED_VIEWER_PASSWORD:}
+    agent:
+      username: ${SEED_AGENT_USERNAME:}
+      password: ${SEED_AGENT_PASSWORD:}
 
 management:
   endpoints:
     web:
       exposure:
-        include: health,info
+        include: health,info,prometheus
   endpoint:
     health:
       show-details: never
       probes:
         enabled: true
+      group:
+        liveness:
+          include: livenessState,ping
+        readiness:
+          # Ingestion is an enrichment dependency only: when it is down problem-api still serves
+          # problems with the degraded flag, so readiness is database-only.
+          include: readinessState,db
+  metrics:
+    tags:
+      application: ${spring.application.name}
+
+logging:
+  pattern:
+    correlation: "[%X{correlationId:-no-correlation}] "
+  level:
+    root: INFO
+    com.instanceguard: INFO

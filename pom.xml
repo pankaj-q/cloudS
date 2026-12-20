@@ -22,6 +22,7 @@
     <modules>
         <module>shared/common-contracts</module>
         <module>platform/db-migrations</module>
+        <module>platform/test-support</module>
         <module>services/ingestion-service</module>
         <module>services/detector-service</module>
         <module>services/problem-api</module>

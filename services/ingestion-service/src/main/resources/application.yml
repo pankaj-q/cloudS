@@ -1,18 +1,73 @@
 spring:
   application:
     name: ingestion-service
+  datasource:
+    url: ${SPRING_DATASOURCE_URL:jdbc:postgresql://localhost:5432/instanceguard}
+    username: ${SPRING_DATASOURCE_USERNAME:instanceguard}
+    password: ${SPRING_DATASOURCE_PASSWORD:instanceguard}
+    hikari:
+      maximum-pool-size: 10
+      minimum-idle: 2
+      connection-timeout: 5000
+  rabbitmq:
+    host: ${SPRING_RABBITMQ_HOST:localhost}
+    port: ${SPRING_RABBITMQ_PORT:5672}
+    username: ${SPRING_RABBITMQ_USERNAME:instanceguard}
+    password: ${SPRING_RABBITMQ_PASSWORD:instanceguard}
+    publisher-confirm-type: correlated
+    publisher-returns: true
+    template:
+      mandatory: true
+    connection-timeout: 5s
 
 server:
   port: 8081
   shutdown: graceful
+  error:
+    include-message: never
+    include-stacktrace: never
+    include-exception: false
+
+security:
+  jwt:
+    # Shared HS256 key material (at least 32 bytes). Supplied via environment; never committed.
+    secret: ${JWT_SECRET}
+    issuer: ${JWT_ISSUER:instanceguard}
+
+app:
+  ingestion:
+    max-future-skew: 5m
+    max-event-age: 30d
+    max-request-body-bytes: 1048576
+  outbox:
+    confirm-timeout: 2s
+    batch-size: 20
+    relay-interval: 1s
 
 management:
   endpoints:
     web:
       exposure:
-        include: health,info
+        include: health,info,prometheus
   endpoint:
     health:
       show-details: never
       probes:
         enabled: true
+      group:
+        liveness:
+          include: livenessState,ping
+        readiness:
+          # RabbitMQ is deliberately excluded: a broker outage delays publishing via the outbox
+          # but the service can still accept and store events, so it must stay ready.
+          include: readinessState,db
+  metrics:
+    tags:
+      application: ${spring.application.name}
+
+logging:
+  pattern:
+    correlation: "[%X{correlationId:-no-correlation}] "
+  level:
+    root: INFO
+    com.instanceguard: INFO

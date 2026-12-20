@@ -1,0 +1,719 @@
+openapi: 3.1.0
+info:
+  title: InstanceGuard Problem API
+  version: 0.1.0
+  description: |
+    REST API for dashboard authentication, browsing and filtering detected problems,
+    aggregate statistics, the rule catalogue, and optimistic-locked status transitions.
+    Hand-maintained contract (no springdoc artifact is published for Spring Boot 4).
+    See docs/api.md for behaviour, error codes, and the instance-lookup resilience policy.
+servers:
+  - url: http://localhost:8083
+    description: Local problem-api
+  - url: http://localhost:8080
+    description: Local gateway (Phase 5/6 compose)
+tags:
+  - name: Auth
+  - name: Problems
+  - name: Rules
+security:
+  - bearerAuth: []
+paths:
+  /api/v1/auth/login:
+    post:
+      tags: [Auth]
+      summary: Obtain a Bearer access token
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/LoginRequest'
+      responses:
+        '200':
+          description: Authenticated; token claims are iss=instanceguard, sub=username, uid, role, iat, exp.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/LoginResponse'
+        '400':
+          $ref: '#/components/responses/ValidationFailed'
+        '401':
+          description: Invalid username or password (same body for unknown user, wrong password, disabled account).
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/ProblemError'
+              example:
+                type: about:blank
+                title: Invalid credentials
+                status: 401
+                detail: Invalid username or password
+                instance: /api/v1/auth/login
+                code: INVALID_CREDENTIALS
+                traceId: f0c9d5a1-2f7b-4f9d-9a1e-3f6d8e0a4b21
+        '415':
+          $ref: '#/components/responses/UnsupportedMediaType'
+  /api/v1/auth/me:
+    get:
+      tags: [Auth]
+      summary: Current identity from verified JWT claims
+      description: Available to every authenticated role, including AGENT.
+      responses:
+        '200':
+          description: Identity
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MeResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+  /api/v1/problems:
+    get:
+      tags: [Problems]
+      summary: Paginated, filtered, sorted problems (ADMIN or VIEWER)
+      parameters:
+        - name: status
+          in: query
+          schema:
+            $ref: '#/components/schemas/ProblemStatus'
+        - name: severity
+          in: query
+          schema:
+            $ref: '#/components/schemas/Severity'
+        - name: ruleCode
+          in: query
+          schema:
+            $ref: '#/components/schemas/RuleCode'
+        - name: instanceId
+          in: query
+          description: Instance slug (^[a-z0-9][a-z0-9-]{1,62}$)
+          schema:
+            type: string
+        - name: q
+          in: query
+          description: Case-insensitive literal substring match on title or description.
+          schema:
+            type: string
+            maxLength: 200
+        - name: from
+          in: query
+          description: Inclusive lower bound on last_seen_at (ISO-8601 instant).
+          schema:
+            type: string
+            format: date-time
+        - name: to
+          in: query
+          description: Inclusive upper bound on last_seen_at (ISO-8601 instant); must not be before from.
+          schema:
+            type: string
+            format: date-time
+        - name: page
+          in: query
+          description: Zero-based page index.
+          schema:
+            type: integer
+            minimum: 0
+            default: 0
+        - name: size
+          in: query
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 100
+            default: 20
+        - name: sort
+          in: query
+          description: |
+            field[,asc|desc] where field is lastSeenAt, firstSeenAt, severity, or createdAt.
+            A bare field defaults to descending. severity ranks CRITICAL > HIGH > MEDIUM > LOW.
+            Every sort is tie-broken by id ascending.
+          schema:
+            type: string
+            default: lastSeenAt,desc
+      responses:
+        '200':
+          description: One page of problems
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProblemPage'
+        '400':
+          $ref: '#/components/responses/ValidationFailed'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+  /api/v1/problems/stats:
+    get:
+      tags: [Problems]
+      summary: Aggregate counts by severity and status (ADMIN or VIEWER)
+      responses:
+        '200':
+          description: Totals; every severity and status is present including zeros
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProblemStatsResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+  /api/v1/problems/{id}:
+    get:
+      tags: [Problems]
+      summary: Problem detail with evidence, audit timeline, and enriched instance (ADMIN or VIEWER)
+      parameters:
+        - $ref: '#/components/parameters/ProblemId'
+      responses:
+        '200':
+          description: Problem detail; instance is null when not found or when the lookup degraded.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetailResponse'
+        '400':
+          $ref: '#/components/responses/ValidationFailed'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/ProblemNotFound'
+  /api/v1/problems/{id}/status:
+    patch:
+      tags: [Problems]
+      summary: Resolve or dismiss an OPEN problem (ADMIN only)
+      description: |
+        Requires If-Match carrying the current version in double quotes. Applies only
+        OPEN -> RESOLVED or OPEN -> DISMISSED, increments version, and records an audit row
+        in the same transaction. Returns the updated problem detail.
+      parameters:
+        - $ref: '#/components/parameters/ProblemId'
+        - $ref: '#/components/parameters/IfMatch'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/StatusChangeRequest'
+      responses:
+        '200':
+          description: Updated problem detail
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetailResponse'
+        '400':
+          $ref: '#/components/responses/ValidationFailed'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/ProblemNotFound'
+        '409':
+          $ref: '#/components/responses/InvalidTransition'
+        '412':
+          $ref: '#/components/responses/PreconditionFailed'
+        '415':
+          $ref: '#/components/responses/UnsupportedMediaType'
+        '428':
+          $ref: '#/components/responses/PreconditionRequired'
+  /api/v1/rules:
+    get:
+      tags: [Rules]
+      summary: Rule catalogue for labels and filter options (ADMIN or VIEWER)
+      responses:
+        '200':
+          description: Rules ordered by default severity urgency, then code
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/RuleView'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+      description: HS256 JWT issued by POST /api/v1/auth/login.
+  parameters:
+    ProblemId:
+      name: id
+      in: path
+      required: true
+      schema:
+        type: string
+        format: uuid
+    IfMatch:
+      name: If-Match
+      in: header
+      required: true
+      description: Current problem version in double quotes, e.g. "3". Missing -> 428; malformed -> 400; stale -> 412.
+      schema:
+        type: string
+        pattern: '^"\d+"$'
+        example: '"0"'
+  responses:
+    ValidationFailed:
+      description: Request fields are invalid (400 VALIDATION_FAILED) with per-field errors.
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/ProblemError'
+          example:
+            type: about:blank
+            title: Validation failed
+            status: 400
+            detail: One or more fields in the request are invalid
+            instance: /api/v1/problems/00000000-0000-0000-0000-000000000200/status
+            code: VALIDATION_FAILED
+            traceId: f0c9d5a1-2f7b-4f9d-9a1e-3f6d8e0a4b21
+            errors:
+              - field: status
+                message: must be RESOLVED or DISMISSED
+    Unauthorized:
+      description: Missing, malformed, expired, or invalid Bearer token (401 UNAUTHORIZED).
+      headers:
+        WWW-Authenticate:
+          schema:
+            type: string
+            example: Bearer
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/ProblemError'
+    Forbidden:
+      description: Authenticated identity lacks the required role (403 FORBIDDEN).
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/ProblemError'
+    ProblemNotFound:
+      description: No problem exists with the given id (404 PROBLEM_NOT_FOUND).
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/ProblemError'
+    InvalidTransition:
+      description: Only OPEN problems can transition to RESOLVED or DISMISSED (409 INVALID_TRANSITION).
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/ProblemError'
+    PreconditionFailed:
+      description: If-Match does not match the stored version (412 PRECONDITION_FAILED); reload using currentVersion.
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/ProblemError'
+          example:
+            type: about:blank
+            title: Precondition failed
+            status: 412
+            detail: Problem was modified concurrently (current version 1, supplied version 0); reload and retry
+            instance: /api/v1/problems/00000000-0000-0000-0000-000000000200/status
+            code: PRECONDITION_FAILED
+            traceId: f0c9d5a1-2f7b-4f9d-9a1e-3f6d8e0a4b21
+            currentVersion: 1
+    PreconditionRequired:
+      description: If-Match header is required for status changes (428 PRECONDITION_REQUIRED).
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/ProblemError'
+    UnsupportedMediaType:
+      description: Content-Type must be application/json (415 UNSUPPORTED_MEDIA_TYPE).
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/ProblemError'
+  schemas:
+    UserRole:
+      type: string
+      enum: [ADMIN, VIEWER, AGENT]
+    ProblemStatus:
+      type: string
+      enum: [OPEN, RESOLVED, DISMISSED]
+    Severity:
+      type: string
+      enum: [LOW, MEDIUM, HIGH, CRITICAL]
+    RuleCode:
+      type: string
+      enum:
+        - SSH_OPEN_TO_WORLD
+        - SENSITIVE_PORT_EXPOSED
+        - SSH_BRUTE_FORCE
+        - VULNERABLE_PACKAGE
+        - INSECURE_SSH_CONFIG
+    LoginRequest:
+      type: object
+      required: [username, password]
+      properties:
+        username:
+          type: string
+          minLength: 1
+          maxLength: 64
+        password:
+          type: string
+          minLength: 1
+          maxLength: 72
+    LoginResponse:
+      type: object
+      required: [token, tokenType, expiresAt, username, role]
+      properties:
+        token:
+          type: string
+        tokenType:
+          type: string
+          const: Bearer
+        expiresAt:
+          type: string
+          format: date-time
+        username:
+          type: string
+        role:
+          $ref: '#/components/schemas/UserRole'
+    MeResponse:
+      type: object
+      required: [id, username, role]
+      properties:
+        id:
+          type: string
+          format: uuid
+        username:
+          type: string
+        role:
+          $ref: '#/components/schemas/UserRole'
+    ProblemSummary:
+      type: object
+      required:
+        - id
+        - instanceId
+        - ruleCode
+        - ruleTitle
+        - severity
+        - status
+        - title
+        - occurrenceCount
+        - firstSeenAt
+        - lastSeenAt
+        - version
+      properties:
+        id:
+          type: string
+          format: uuid
+        instanceId:
+          type: string
+        ruleCode:
+          $ref: '#/components/schemas/RuleCode'
+        ruleTitle:
+          type: string
+        severity:
+          $ref: '#/components/schemas/Severity'
+        status:
+          $ref: '#/components/schemas/ProblemStatus'
+        title:
+          type: string
+        occurrenceCount:
+          type: integer
+          minimum: 1
+        firstSeenAt:
+          type: string
+          format: date-time
+        lastSeenAt:
+          type: string
+          format: date-time
+        closedAt:
+          type: [string, 'null']
+          format: date-time
+        version:
+          type: integer
+          format: int64
+          minimum: 0
+    ProblemPage:
+      type: object
+      required: [items, page, size, totalElements, totalPages]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/ProblemSummary'
+        page:
+          type: integer
+          minimum: 0
+        size:
+          type: integer
+          minimum: 1
+          maximum: 100
+        totalElements:
+          type: integer
+          format: int64
+          minimum: 0
+        totalPages:
+          type: integer
+          minimum: 0
+    InstanceView:
+      type: object
+      required: [instanceId, hostname, region, os, tags, registeredAt, lastSeenAt]
+      properties:
+        instanceId:
+          type: string
+        hostname:
+          type: string
+        region:
+          type: string
+        os:
+          type: string
+        tags:
+          type: object
+          additionalProperties:
+            type: string
+        registeredAt:
+          type: string
+          format: date-time
+        lastSeenAt:
+          type: string
+          format: date-time
+    TransitionView:
+      type: object
+      required: [id, fromStatus, toStatus, note, createdAt]
+      properties:
+        id:
+          type: integer
+          format: int64
+        fromStatus:
+          $ref: '#/components/schemas/ProblemStatus'
+        toStatus:
+          $ref: '#/components/schemas/ProblemStatus'
+        actorId:
+          type: [string, 'null']
+          format: uuid
+        actorUsername:
+          type: [string, 'null']
+        note:
+          type: [string, 'null']
+          maxLength: 1000
+        createdAt:
+          type: string
+          format: date-time
+    ProblemDetailResponse:
+      type: object
+      required:
+        - id
+        - instanceId
+        - ruleCode
+        - ruleTitle
+        - severity
+        - status
+        - dedupeKey
+        - title
+        - description
+        - remediation
+        - evidence
+        - occurrenceCount
+        - firstSeenAt
+        - lastSeenAt
+        - version
+        - createdAt
+        - updatedAt
+        - instanceLookupDegraded
+        - transitions
+      properties:
+        id:
+          type: string
+          format: uuid
+        instanceId:
+          type: string
+        ruleCode:
+          $ref: '#/components/schemas/RuleCode'
+        ruleTitle:
+          type: string
+        severity:
+          $ref: '#/components/schemas/Severity'
+        status:
+          $ref: '#/components/schemas/ProblemStatus'
+        dedupeKey:
+          type: string
+        title:
+          type: string
+        description:
+          type: string
+        remediation:
+          type: string
+        evidence:
+          type: object
+          additionalProperties: true
+          description: Evidence snapshot as stored on the problem row (JSONB).
+        occurrenceCount:
+          type: integer
+          minimum: 1
+        firstSeenAt:
+          type: string
+          format: date-time
+        lastSeenAt:
+          type: string
+          format: date-time
+        closedAt:
+          type: [string, 'null']
+          format: date-time
+        closedById:
+          type: [string, 'null']
+          format: uuid
+        closedByUsername:
+          type: [string, 'null']
+        resolutionNote:
+          type: [string, 'null']
+          maxLength: 1000
+        version:
+          type: integer
+          format: int64
+          minimum: 0
+        createdAt:
+          type: string
+          format: date-time
+        updatedAt:
+          type: string
+          format: date-time
+        instance:
+          oneOf:
+            - $ref: '#/components/schemas/InstanceView'
+            - type: 'null'
+          description: Null when the instance is unregistered (404 from ingestion) or the lookup degraded.
+        instanceLookupDegraded:
+          type: boolean
+          description: True when ingestion timed out, errored, answered non-404 4xx, or the circuit was open.
+        transitions:
+          type: array
+          items:
+            $ref: '#/components/schemas/TransitionView'
+    StatusChangeRequest:
+      type: object
+      required: [status]
+      properties:
+        status:
+          allOf:
+            - $ref: '#/components/schemas/ProblemStatus'
+          description: Must be RESOLVED or DISMISSED; OPEN is rejected with 400 VALIDATION_FAILED.
+        note:
+          type: [string, 'null']
+          maxLength: 1000
+          description: Trimmed; blank is stored as null. Copied to resolutionNote and the transition note.
+    SeverityStats:
+      type: object
+      required: [severity, open, resolved, dismissed, total]
+      properties:
+        severity:
+          $ref: '#/components/schemas/Severity'
+        open:
+          type: integer
+          format: int64
+        resolved:
+          type: integer
+          format: int64
+        dismissed:
+          type: integer
+          format: int64
+        total:
+          type: integer
+          format: int64
+    ProblemStatsResponse:
+      type: object
+      required: [total, byStatus, bySeverity]
+      properties:
+        total:
+          type: integer
+          format: int64
+        byStatus:
+          type: object
+          required: [OPEN, RESOLVED, DISMISSED]
+          properties:
+            OPEN:
+              type: integer
+              format: int64
+            RESOLVED:
+              type: integer
+              format: int64
+            DISMISSED:
+              type: integer
+              format: int64
+        bySeverity:
+          type: array
+          description: Always ordered CRITICAL, HIGH, MEDIUM, LOW and includes zero rows.
+          minItems: 4
+          maxItems: 4
+          items:
+            $ref: '#/components/schemas/SeverityStats'
+    RuleView:
+      type: object
+      required: [code, title, description, remediation, defaultSeverity, enabled]
+      properties:
+        code:
+          $ref: '#/components/schemas/RuleCode'
+        title:
+          type: string
+        description:
+          type: string
+        remediation:
+          type: string
+        defaultSeverity:
+          $ref: '#/components/schemas/Severity'
+        enabled:
+          type: boolean
+    FieldViolation:
+      type: object
+      required: [field, message]
+      properties:
+        field:
+          type: string
+        message:
+          type: string
+    ProblemError:
+      type: object
+      description: RFC 9457 problem details with code, traceId, optional errors[], and optional currentVersion.
+      required: [type, title, status, detail, code, traceId]
+      properties:
+        type:
+          type: string
+          default: about:blank
+        title:
+          type: string
+        status:
+          type: integer
+        detail:
+          type: string
+        instance:
+          type: string
+        code:
+          type: string
+          enum:
+            - VALIDATION_FAILED
+            - UNAUTHORIZED
+            - INVALID_CREDENTIALS
+            - FORBIDDEN
+            - PROBLEM_NOT_FOUND
+            - NOT_FOUND
+            - METHOD_NOT_ALLOWED
+            - INVALID_TRANSITION
+            - PRECONDITION_FAILED
+            - UNSUPPORTED_MEDIA_TYPE
+            - PRECONDITION_REQUIRED
+            - INTERNAL_ERROR
+        traceId:
+          type: string
+        errors:
+          type: array
+          items:
+            $ref: '#/components/schemas/FieldViolation'
+        currentVersion:
+          type: integer
+          format: int64
+          description: Present on 412 PRECONDITION_FAILED only.

@@ -5,7 +5,7 @@ SSH brute-force attempts, vulnerable packages, insecure SSH config) into an inge
 detector turns them into problems; a React dashboard lets the security team filter, chart, and
 resolve them.
 
-![status](https://img.shields.io/badge/status-phase%200%20of%208-blue) ![java](https://img.shields.io/badge/Java-21-orange) ![spring](https://img.shields.io/badge/Spring%20Boot-4.1.4-brightgreen) ![postgres](https://img.shields.io/badge/PostgreSQL-17-blue) ![rabbitmq](https://img.shields.io/badge/RabbitMQ-4-orange)
+![status](https://img.shields.io/badge/status-phase%204%20of%208-blue) ![java](https://img.shields.io/badge/Java-21-orange) ![spring](https://img.shields.io/badge/Spring%20Boot-4.1.4-brightgreen) ![postgres](https://img.shields.io/badge/PostgreSQL-17-blue) ![rabbitmq](https://img.shields.io/badge/RabbitMQ-4-orange)
 
 > These badges are static text; CI badges are added in Phase 7 once GitHub Actions is running.
 

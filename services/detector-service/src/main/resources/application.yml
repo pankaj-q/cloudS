@@ -1,18 +1,74 @@
 spring:
   application:
     name: detector-service
+  datasource:
+    url: ${SPRING_DATASOURCE_URL:jdbc:postgresql://localhost:5432/instanceguard}
+    username: ${SPRING_DATASOURCE_USERNAME:instanceguard}
+    password: ${SPRING_DATASOURCE_PASSWORD:instanceguard}
+    hikari:
+      maximum-pool-size: 10
+      minimum-idle: 2
+      connection-timeout: 5000
+  rabbitmq:
+    host: ${SPRING_RABBITMQ_HOST:localhost}
+    port: ${SPRING_RABBITMQ_PORT:5672}
+    username: ${SPRING_RABBITMQ_USERNAME:instanceguard}
+    password: ${SPRING_RABBITMQ_PASSWORD:instanceguard}
+    connection-timeout: 5s
+    listener:
+      simple:
+        acknowledge-mode: auto
+        prefetch: 20
+        concurrency: 3
+        max-concurrency: 3
+        default-requeue-rejected: false
+        missing-queues-fatal: true
 
 server:
   port: 8082
   shutdown: graceful
+  error:
+    include-message: never
+    include-stacktrace: never
+    include-exception: false
+
+app:
+  detector:
+    brute-force-window: 60s
+    brute-force-threshold: 5
+    brute-force-critical-threshold: 20
+    brute-force-max-keys: 50000
+    # Total delivery attempts for transient failures (initial attempt + 2 retries).
+    retry-max-attempts: 3
+    retry-initial-interval: 500ms
+    retry-multiplier: 2.0
+    retry-max-delay: 2s
+    window-eviction-interval: 60s
+    window-eviction-initial-delay: 60s
+    rules-refresh-interval: 30s
 
 management:
   endpoints:
     web:
       exposure:
-        include: health,info
+        include: health,info,prometheus
   endpoint:
     health:
       show-details: never
       probes:
         enabled: true
+      group:
+        liveness:
+          include: livenessState,ping
+        readiness:
+          include: readinessState,db,rabbit
+  metrics:
+    tags:
+      application: ${spring.application.name}
+
+logging:
+  pattern:
+    correlation: "[event=%X{eventId:-} instance=%X{instanceId:-}] "
+  level:
+    root: INFO
+    com.instanceguard: INFO

@@ -1,0 +1,71 @@
+name: ${COMPOSE_PROJECT_NAME:-instanceguard}
+
+# Local development infrastructure. Production adds deploy/oci/compose.prod.yml as an override.
+# Every value comes from .env (copy from .env.example); never hard-code secrets here.
+
+services:
+  postgres:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-instanceguard}
+      POSTGRES_USER: ${POSTGRES_USER:-instanceguard}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required}
+    ports:
+      - "${POSTGRES_HOST_PORT:-5432}:5432"
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 5s
+    networks:
+      - backend
+
+  rabbitmq:
+    image: rabbitmq:4.4-management-alpine
+    environment:
+      RABBITMQ_DEFAULT_USER: ${RABBITMQ_USER:-instanceguard}
+      RABBITMQ_DEFAULT_PASS: ${RABBITMQ_PASSWORD:?RABBITMQ_PASSWORD is required}
+    ports:
+      - "${RABBITMQ_HOST_PORT:-5672}:5672"
+      - "${RABBITMQ_MANAGEMENT_HOST_PORT:-15672}:15672"
+    volumes:
+      - rabbitmq-data:/var/lib/rabbitmq
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 20s
+    networks:
+      - backend
+
+  # One-shot schema deployment. Runs the same Flyway SQL that the migration tests verify,
+  # using the official Flyway CLI image (no custom runner code to maintain).
+  migrate:
+    image: flyway/flyway:12.4.0-alpine
+    command:
+      - -url=jdbc:postgresql://postgres:5432/${POSTGRES_DB:-instanceguard}
+      - -user=${POSTGRES_USER:-instanceguard}
+      - -password=${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required}
+      - -locations=filesystem:/flyway/sql
+      - -connectRetries=10
+      - migrate
+    volumes:
+      - ./platform/db-migrations/src/main/resources/db/migration:/flyway/sql:ro
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: "no"
+    networks:
+      - backend
+
+volumes:
+  postgres-data:
+  rabbitmq-data:
+
+networks:
+  backend:
+    driver: bridge

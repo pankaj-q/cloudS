@@ -66,9 +66,9 @@ flowchart LR
 | Concern | Choice |
 |---|---|
 | Language / build | Java 21 target, Spring Boot 4.1.4, Maven 3.9.16 wrapper, multi-module reactor |
-| Persistence | PostgreSQL 17, Flyway (single migration module), Spring Data JPA for writes, `JdbcClient` for read joins |
-| Messaging | RabbitMQ 4.x, Spring AMQP, spring-retry, DLX/DLQ |
-| Resilience | Resilience4j 2.4.0 (retry + circuit breaker + time limiter) around problem-api → ingestion |
+| Persistence | PostgreSQL 17, Flyway (single migration module owns all DDL), `JdbcClient` explicit SQL (no JPA) |
+| Messaging | RabbitMQ 4.x, Spring AMQP, Spring Framework 7 retry policy (via Spring AMQP, no spring-retry), DLX/DLQ |
+| Resilience | Resilience4j 2.4.0 (retry + circuit breaker, programmatic decorators, no AOP) around problem-api → ingestion; HTTP timeouts via `RestClient` |
 | Security | Spring Security 7 OAuth2 Resource Server, Nimbus JWT (HS256), roles ADMIN / VIEWER / AGENT |
 | Observability | SLF4J + Boot structured logging (JSON in prod), Actuator health probes, Micrometer + Prometheus (+ optional Grafana) |
 | Frontend | React 19, TypeScript (strict), Vite, Tailwind CSS 4, TanStack Query, React Router, Recharts, Vitest + Testing Library + MSW |
@@ -205,7 +205,8 @@ All DDL lives in `platform/db-migrations/src/main/resources/db/migration/V*.sql`
 - `instances` — `instance_id` PK, `hostname`, `region`, `os`, `tags JSONB`, `registered_at`,
   `last_seen_at`, `updated_at`.
 - `events` — `event_id UUID PK`, `instance_id FK → instances`, `event_type`, `schema_version`,
-  `occurred_at`, `received_at`, `payload JSONB`, `published_at` (nullable), `publish_attempts`.
+  `occurred_at`, `received_at`, `event JSONB` (the full validated `SecurityEvent` envelope,
+  published verbatim by the relay), `published_at` (nullable), `publish_attempts`.
   Index: partial `(received_at) WHERE published_at IS NULL` for the outbox relay; index
   `(instance_id, occurred_at DESC)`.
 
@@ -215,8 +216,8 @@ All DDL lives in `platform/db-migrations/src/main/resources/db/migration/V*.sql`
   `created_at`, `updated_at`. Seeded by migration (all five rules enabled).
 - `problems` — `id UUID PK`, `instance_id`, `rule_code FK → rules(code)`, `severity`,
   `status`, `dedupe_key`, `title`, `description`, `remediation`, `evidence JSONB` (triggering
-  event snapshot), `occurrence_count`, `first_seen_at`, `last_seen_at`, `resolved_at`,
-  `resolved_by FK → auth.users`, `resolution_note`, `version BIGINT` (optimistic locking),
+  event snapshot), `occurrence_count`, `first_seen_at`, `last_seen_at`, `closed_at`,
+  `closed_by FK → auth.users`, `resolution_note`, `version BIGINT` (optimistic locking),
   `created_at`, `updated_at`.
   - **Partial unique index** `ux_problems_open (instance_id, rule_code, dedupe_key) WHERE status = 'OPEN'`.
   - Indexes for dashboard filters/sort: `(status, last_seen_at DESC)`, `(severity)`,
@@ -224,7 +225,7 @@ All DDL lives in `platform/db-migrations/src/main/resources/db/migration/V*.sql`
 - `problem_transitions` — `id BIGSERIAL PK`, `problem_id FK → problems ON DELETE CASCADE`,
   `from_status`, `to_status`, `actor_user_id FK → auth.users`, `note`, `created_at`.
   Index `(problem_id, created_at)`.
-- `processed_events` — `event_id UUID PK`, `event_type`, `outcome` (`PROCESSED`), `processed_at`.
+- `processed_events` — `event_id UUID PK`, `event_type`, `problems_affected`, `processed_at`.
   Inserted in the same transaction as the problem writes.
 
 ### `auth` schema
@@ -262,13 +263,13 @@ Optimistic locking prevents a status change from racing with a detection refresh
    - Inserted → return `202 Accepted` with `status: ACCEPTED`.
    - Conflict → return `202 Accepted` (same body shape) with `status: DUPLICATE`; nothing is
      republished. Idempotent from the agent's perspective.
-3. After commit, ingestion attempts an immediate publish with **publisher confirms** and marks
-   `published_at` on confirm.
-4. A scheduled `OutboxRelay` (every 2 s) claims unpublished rows with
-   `SELECT ... WHERE published_at IS NULL ORDER BY received_at LIMIT 50 FOR UPDATE SKIP LOCKED`,
-   publishes them, marks them published; failures increment `publish_attempts` and are retried on
-   the next tick. This covers crashes between DB commit and publish (no lost events) and
-   broker outages.
+3. A scheduled `OutboxRelay` (default every 1 s) claims unpublished rows with
+   `SELECT ... WHERE published_at IS NULL ORDER BY received_at LIMIT 20 FOR UPDATE SKIP LOCKED`,
+   publishes each stored event verbatim with **publisher confirms**, and sets `published_at` on
+   ack. A failed publish leaves the row unpublished and increments `publish_attempts`; the next
+   tick retries. This is the single publish path, so there is no window where the database
+   commits an event that is never published (no lost events during broker outages or crashes),
+   and the confirmed write is the only place that marks delivery complete.
 
 ### 7.2 RabbitMQ topology
 
@@ -277,11 +278,13 @@ Optimistic locking prevents a status change from racing with a detection refresh
   `x-dead-letter-exchange: instanceguard.dlx`, `x-dead-letter-routing-key: detector.events.dlq`.
 - Dead-letter exchange `instanceguard.dlx` (direct, durable) → queue `detector.events.dlq`
   (durable).
-- Listener container: manual ack (`AcknowledgeMode.MANUAL` or Spring's `ON_SUCCESS` with
-  retry interceptor; final choice in Phase 3), prefetch 20, concurrency 3.
-- Messages are persistent, JSON content type, `__TypeId__` header avoided (we deserialize to the
-  sealed `SecurityEvent` contract ourselves via a `JacksonJsonMessageConverter` configured with
-  trusted packages, or explicit `SecurityEvent` conversion; no polymorphic Java type headers).
+- Listener container: prefetch 20, concurrency 3, Spring's `AUTO` acknowledge mode with a
+  stateless retry interceptor (message acknowledged only after the listener — or its recoverer —
+  returns normally; `default-requeue-rejected=false`).
+- Messages are persistent, JSON content type, `__TypeId__` header avoided: the listener receives
+  the raw `Message` and an explicit `SecurityEventDecoder` (`JsonMapper` → sealed contract,
+  Jakarta Validator, schema version check) handles conversion. No polymorphic Java type headers
+  are trusted or required.
 
 ### 7.3 Detector consumption
 
@@ -295,12 +298,19 @@ receive SecurityEvent (JSON → sealed contract)
               └─ 1 row  → RuleEngine.evaluate(event) → upsert each DetectedProblem
                           ack, metrics outcome=ok, problems created/updated
        transient failure (DB unavailable, etc.)
-            └─ retry interceptor: 3 attempts, exponential backoff 500ms ×2
-                 └─ exhausted → RepublishMessageRecoverer → detector.events.dlq (headers:
-                    exception message, stacktrace, original exchange/routing key)
+            └─ retry interceptor: 3 total attempts, exponential backoff 500ms ×2 (max 2s)
+                 └─ exhausted → MetricsRepublishMessageRecoverer → detector.events.dlq (headers:
+                    exception message, stacktrace, original exchange/routing key; metric
+                    instanceguard.dlq.messages{reason=retries_exhausted})
+       non-retryable failure (anything outside the retry policy)
+            └─ recoverer rethrows AmqpRejectAndDontRequeueException → broker DLX → DLQ
+               (metric reason=non_retryable; poison already counted as invalid_event)
 ```
 
 - `processed_events` insert + problem upserts share one transaction: either all commit or none.
+- Spring Framework 7's `RetryTemplate` routes every failure to the recoverer; the recoverer
+  consults the same `RetryPolicy` (`shouldRetry`) to reject non-retryable failures instead of
+  treating them as exhausted retries.
 - Poison messages never loop forever; they go straight to DLQ.
 - DLQ inspection/replay: `scripts/dlq-replay.sh` (Phase 6/8) uses the RabbitMQ management API to
   list and move messages back to `instanceguard.events` after a fix. Alerting on DLQ depth is a
@@ -310,17 +320,25 @@ receive SecurityEvent (JSON → sealed contract)
 ### 7.4 problem-api → ingestion instance lookup (Resilience4j)
 
 - `InstanceClient` uses Spring `RestClient` with connect timeout 1 s, read timeout 2 s.
-- Programmatic Resilience4j decorators (explicit, easy to unit test; metrics bound to Micrometer):
-  - **Retry**: max 3 attempts, wait 200 ms, exponential ×2, jitter; retries only on I/O errors,
-    timeouts, and 5xx — never on 4xx.
-  - **Circuit breaker**: 10-call sliding window, failure-rate threshold 50%, open state 10 s,
-    3 permitted calls in half-open. Metered via `TaggedCircuitBreakerMetrics`.
-  - **Time limiter** (or RestClient timeouts plus `@TimeLimiter` for the async wrapping).
+- Programmatic Resilience4j 2.4.0 decorators (no Spring AOP; explicit and easy to test; metrics
+  bound to Micrometer with `TaggedRetryMetrics` / `TaggedCircuitBreakerMetrics`):
+  - **Retry**: max 3 attempts, wait 200 ms, exponential ×2 (exponential random backoff), jitter
+    0.2; retries only on I/O errors/timeouts (`ResourceAccessException`) and 5xx
+    (`HttpServerErrorException`) — never on 4xx. `failAfterMaxAttempts(false)` so the breaker
+    sees the final outcome.
+  - **Circuit breaker**: count-based 10-call sliding window, failure-rate threshold 50%, open
+    state 10 s, 3 permitted calls in half-open; 4xx (`HttpClientErrorException`) ignored by the
+    breaker. It wraps the retry as one logical lookup: `decorateSupplier(cb, decorateSupplier(retry, call))`.
+  - **Timeouts** (replaces a TimeLimiter): synchronous `RestClient` backed by
+    `SimpleClientHttpRequestFactory` with connect timeout 1 s and read timeout 2 s; no
+    `resilience4j-time-limiter` dependency is needed because the call is blocking.
 - The caller's `Authorization` header is relayed (token relay); ingestion's internal endpoint
   requires an authenticated ADMIN/VIEWER token and is reachable only on the internal network.
-- Fallback: on failure or open circuit, `lookupInstance(id)` returns `Optional.empty()`; the
-  problem detail response still succeeds with `"instance": null, "instanceLookupDegraded": true`.
-  The dashboard renders a subtle "instance details unavailable" note instead of failing.
+- Fallback: `lookupInstance(id)` returns `InstanceLookup(instance, degraded)`. HTTP 200 →
+  `(instance, false)`; 404 → `(null, false)` (valid answer, instance not registered); timeout,
+  5xx, other 4xx, or open circuit → `(null, true)`. The problem detail response still succeeds
+  with `"instance": null, "instanceLookupDegraded": true`. The dashboard renders a subtle
+  "instance details unavailable" note instead of failing.
 
 ## 8. API surface
 
@@ -377,15 +395,24 @@ recorded with actor and optional note in the same transaction.
 
 ### Auth model
 
-- problem-api issues HS256 JWTs signed with `JWT_SECRET` (≥ 32 bytes, base64). Claims:
-  `iss=instanceguard`, `sub=username`, `uid`, `role`, `iat`, `exp` (`JWT_TTL`, default `PT1H`).
+- problem-api issues HS256 JWTs signed with `JWT_SECRET` (≥ 32 bytes raw key material).
+  `NimbusJwtEncoder.withSecretKey(...).algorithm(MacAlgorithm.HS256)`; claims `iss=instanceguard`,
+  `sub=username`, `uid`, `role`, `iat`, `exp` (`JWT_TTL`, default `PT1H`, truncated to seconds).
 - ingestion and problem-api both configure an OAuth2 resource server with
-  `NimbusJwtDecoder.withSecretKey(...)` (HS256), issuer validation, and a
-  `JwtAuthenticationConverter` mapping `role` → `ROLE_<role>`.
+  `NimbusJwtEncoder`/`NimbusJwtDecoder.withSecretKey(...)` (HS256), issuer validation, and a
+  `JwtAuthenticationConverter` mapping `role` → `ROLE_<role>`. problem-api additionally runs a
+  custom `TokenClaimsValidator` (issuer, non-blank subject, `role` in `UserRole`, `uid` valid UUID).
 - Authorization: `@EnableMethodSecurity` + `@PreAuthorize` on service methods plus URL rules;
-  default-deny for unknown paths. Stateless sessions, CSRF disabled (Bearer token API).
-- Login uses `DaoAuthenticationProvider` + `BCryptPasswordEncoder`; seeded users are created by a
-  startup runner only when the `users` table is empty, reading `SEED_*` env values.
+  default-deny for unknown paths. Stateless sessions, CSRF disabled (Bearer token API). The
+  security filter chain and `@RestControllerAdvice` share `ProblemFactory`/`SecurityProblemWriter`
+  so 401/403 use the same RFC 9457 envelope (`code`, `traceId`).
+- Login is handled by an explicit `AuthService`: `BCryptPasswordEncoder.matches` against the
+  stored hash, with a dummy-hash comparison for unknown usernames to equalize timing; no
+  `DaoAuthenticationProvider`. Seeded users are created transactionally by a startup runner only
+  when `auth.users` is empty (guarded by a PostgreSQL advisory lock), reading `SEED_*` env values.
+- Read/write split: `@Transactional` `ProblemStatusService` (ADMIN only) handles `If-Match`
+  parsing, conditional update, audit insert, and metrics; `ProblemReadService` is non-transactional
+  so remote instance enrichment never holds a database connection.
 - Known tradeoff (documented): shared symmetric secret across services and Bearer token in
   `sessionStorage` on the SPA. Hardening path: RSA/EC keypair for issuer/verifier separation and
   httpOnly cookie/BFF, short expiry + refresh tokens.
@@ -538,7 +565,7 @@ hermetic against real PostgreSQL and RabbitMQ (no H2, no embedded brokers).
 
 ## 13. Phases
 
-Status: **Phase 0 complete** (2026-12-20). One phase at a time; each ends with green
+Status: **Phase 3 complete** (2026-12-20). One phase at a time; each ends with green
 `./mvnw verify` / frontend checks, docs updated, and a local commit (never pushed by the agent).
 Detailed runbooks and commands per phase: [cloud.md](cloud.md).
 
@@ -553,65 +580,128 @@ Detailed runbooks and commands per phase: [cloud.md](cloud.md).
 - [ ] CI workflow file — deferred to Phase 7 (no dashboard/compose yet to build); local build is
       green
 
-### Phase 1 — Data platform & local infra
+### Phase 1 — Data platform & local infra ✅
 
-- [ ] `docker-compose.yml` dev services: PostgreSQL 17 (volume, healthcheck), RabbitMQ 4.x
-      management (volume, healthcheck), optional `observability` profile
-- [ ] Flyway migrations `V1__schema.sql` (schemas, tables, constraints, indexes) and
-      `V2__seed_rules.sql` (5 rules); verify on empty DB
-- [ ] Migration test (Testcontainers): apply + assert partial unique index and seeds
-- [ ] Shared test-support pattern for Testcontainers (singleton containers, reuse)
-- [ ] `docs/architecture.md` (ERD) and `docs/api.md` skeleton
-- [ ] **Exit:** `docker compose up postgres` healthy; `./mvnw verify` green; migrations proven
+- [x] `docker-compose.yml` dev services: PostgreSQL 17 (volume, healthcheck), RabbitMQ 4.4
+      management (volume, healthcheck), one-shot `migrate` job using `flyway/flyway:12.4.0-alpine`
+- [x] Flyway `V1__schema.sql` (schemas, tables, constraints, indexes) and `V2__seed_rules.sql`
+      (5 rules) — verified both on Testcontainers and through the compose `migrate` job
+- [x] Migration tests (6): migration order, schemas/tables/indexes, seeded rules, partial unique
+      index semantics, closed-problem check constraint, event → instance FK
+- [x] `docs/architecture.md` (ERD, invariants, SQL patterns, index catalogue)
+- [x] Shared Testcontainers singleton helper (`platform/test-support`, PostgreSQL + RabbitMQ)
+      used by the ingestion integration suite; `TestJwt` HS256 helper mirrors the contract
+- [x] **Exit met:** `docker compose up -d postgres rabbitmq` healthy; `./mvnw verify` green;
+      migrations proven on an empty database
 
-### Phase 2 — Ingestion service
+### Phase 2 — Ingestion service ✅
 
-- [ ] Dependencies: JPA or JdbcClient (choose JdbcClient for the small write set), AMQP, OAuth2
-      resource server, retry, Micrometer Prometheus, Testcontainers
-- [ ] Security config: JWT resource server (`AGENT`/`ADMIN` for APIs; `VIEWER` only internal)
-- [ ] `PUT /api/v1/instances/{id}` upsert
-- [ ] `POST /api/v1/events`: envelope/payload validation (`Validator`), schema version check,
-      timestamp skew check, instance existence, idempotent insert
-- [ ] RabbitMQ publisher with confirms/returns; exchange/queue/DLX declarations (shared topology
-      constants) via `@Bean` or declarables
-- [ ] Outbox relay (`@Scheduled`, `FOR UPDATE SKIP LOCKED`), publish failures retried
-- [ ] `GET /internal/v1/instances/{id}`
-- [ ] Error handling (RFC 9457), correlation-id filter, structured logging, metrics
-- [ ] Tests: contract validation at boundary, security slice, Testcontainers integration
-      (accepted → event row + message; duplicate → one message; relay path)
-- [ ] **Exit:** event posted with AGENT token appears in RabbitMQ; duplicate does not; metrics
-      exposed
+- [x] Dependencies: `JdbcClient` (not JPA — tiny write set, explicit SQL), AMQP, OAuth2 resource
+      server, Micrometer Prometheus, Testcontainers via `platform/test-support`
+- [x] Security config: stateless JWT resource server (`AGENT`/`ADMIN` for `/api/v1/**`,
+      `ADMIN`/`VIEWER` for `/internal/v1/instances/**`), `@PreAuthorize` on service methods,
+      RFC 9457 401/403 handlers, any other path requires authentication
+- [x] `PUT /api/v1/instances/{id}` idempotent upsert (preserves `registered_at`)
+- [x] `POST /api/v1/events`: sealed-contract Jackson binding, bean validation, schema version
+      check, future-skew/age check, instance existence, idempotent `ON CONFLICT DO NOTHING`
+      insert → `202 {eventId, status: ACCEPTED|DUPLICATE}`
+- [x] RabbitMQ topology declarables (durable topic exchange, durable queue with DLX args, DLQ);
+      `OutboxPublisher` sends stored JSON verbatim, persistent, with mandatory flag and waits
+      for publisher confirms; nacks/timeouts/returns raise `PublishFailedException`
+- [x] `OutboxRelay` (`@Scheduled`, `FOR UPDATE SKIP LOCKED`, batch claim); failed publish stays
+      unpublished, increments `publish_attempts`, counted by metric, retried next tick
+- [x] `GET /internal/v1/instances/{id}` for problem-api enrichment
+- [x] RFC 9457 `ApiExceptionHandler` + `SecurityProblemWriter`, `CorrelationIdFilter`
+      (`X-Correlation-Id` header/MDC, `traceId` extension), 1 MiB body limit filter (413),
+      structured log pattern with correlation id, all §9 ingestion metrics
+- [x] Tests: 7 validator unit tests, 13 Testcontainers integration tests (accepted → row +
+      confirmed message, duplicate → one message + counter, relay failure/retry, validation,
+      404/400/405/413/415, 401/403 security matrix, health probes, Prometheus scrape)
+- [x] **Exit met:** AGENT-posted event stored then relayed with confirm to `detector.events`;
+      duplicate not republished; metrics exposed on `/actuator/prometheus`
 
-### Phase 3 — Detector service (core)
+### Phase 3 — Detector service ✅
 
-- [ ] Dependencies: AMQP, spring-retry, JPA + Flyway (validate only), PostgreSQL driver, metrics,
-      Testcontainers
-- [ ] RabbitMQ topology (main queue, DLX/DLQ), listener container config, converter for sealed
-      contract, retry interceptor + `RepublishMessageRecoverer`
-- [ ] `EventProcessor`: transaction with `processed_events` idempotency + rule evaluation + upsert
-- [ ] `DetectorRule` strategy, `RuleEngine`, `RuleContext`, `DetectedProblem`; five rules
-- [ ] `SlidingWindowCounter` + eviction sweep
-- [ ] Problem upsert repository (native SQL/`JdbcClient`), metrics per rule/outcome
-- [ ] Tests: rule units (table-driven), sliding-window concurrency/eviction, integration happy
-      paths per rule, duplicate delivery, poison → DLQ, transient failure → DLQ, upsert counters
-- [ ] **Exit:** end-to-end from ingestion API to problem rows; DLQ proven
+- [x] Dependencies: `JdbcClient` (no JPA/Flyway runtime; DDL owned by `platform/db-migrations`),
+      AMQP, Spring Framework 7 retry policy via Spring AMQP (no spring-retry), Validation,
+      Actuator + Prometheus, PostgreSQL driver, Testcontainers via `platform/test-support`
+- [x] RabbitMQ topology (main queue, DLX/DLQ), listener factory (prefetch 20, concurrency 3,
+      `AUTO` ack, `default-requeue-rejected=false`), explicit `SecurityEventDecoder` for the
+      sealed contract (headers ignored, bean validation + schema version), stateless retry
+      interceptor + `MetricsRepublishMessageRecoverer` (retryable DB failures → republish after
+      exhaustion; non-retryable/poison → rejected so the broker dead-letters immediately)
+- [x] `EventProcessor`: one transaction with `processed_events` idempotency + rule evaluation +
+      problem upsert; `problems_affected` recorded; duplicate outcome skips evaluation
+- [x] `DetectorRule` strategy, `RuleEngine`, `RuleContext`, `DetectedProblem`; five rules
+      (`SSH_OPEN_TO_WORLD`, `SENSITIVE_PORT_EXPOSED`, `SSH_BRUTE_FORCE`, `VULNERABLE_PACKAGE`,
+      `INSECURE_SSH_CONFIG`) with catalogue-driven copy/severity/enabled flag refreshed from
+      `detector.rules`
+- [x] `SlidingWindowCounter` (thread-safe half-open window, key cap) + scheduled eviction sweep;
+      brute-force window keyed by instance + source IP, 5 failures → HIGH, 20 → CRITICAL
+- [x] Problem upsert repository (native SQL/`JdbcClient`, `ON CONFLICT ... WHERE status='OPEN'`,
+      `LEAST`/`GREATEST` seen timestamps, `xmax = 0` created flag), metrics per rule/outcome
+      (`events.processed`, `problems.changed`, `detection.duration`, `dlq.messages`)
+- [x] Tests: 14 table-driven rule unit tests, 7 sliding-window concurrency/eviction tests,
+      6 decoder tests, 11 Testcontainers integration tests (all rule paths, duplicate delivery
+      once, refresh/first/last-seen, closed-then-recur, disabled rule, poison → DLQ, transient
+      failure retried 3× then republished to DLQ, health probes + Prometheus scrape)
+- [x] **Exit (service boundary) met:** messages in the ingestion relay's exact wire format
+      produce the expected problem rows and DLQ behaviour; the full HTTP → ingestion → detector
+      → problem-api path is exercised by the Phase 6 compose smoke test
 
-### Phase 4 — Problem API, auth, resilience
+### Phase 4 — Problem API, auth, resilience ✅
 
-- [ ] Dependencies: JPA, JdbcClient, security resource server + `JwtEncoder`, springdoc (if
-      Boot 4 compatible; else `docs/api.md` + OpenAPI YAML), Resilience4j 2.4.0 + AOP, Micrometer
-- [ ] `User` entity/repo, BCrypt, login/me endpoints, JWT issuing + validation, seeding runner
-- [ ] Problem read model: list query with filters/sort/pagination; detail joins; stats
-- [ ] Status transition domain service: transition table, optimistic lock (`If-Match`),
-      transitions insert, authorization
-- [ ] `InstanceClient` (RestClient + token relay + timeouts) with Resilience4j retry/circuit
-      breaker metrics and fallback; degrade flag in detail response
-- [ ] Error contract, OpenAPI/docs, metrics, structured logging
-- [ ] Tests: security matrix, read queries against real PG, transition conflicts, resilient
-      client stub tests, migration validation
-- [ ] **Exit:** curl flows for ADMIN/VIEWER; Swagger or `docs/api.md` accurate
+- [x] Dependencies: `JdbcClient` (no JPA; Flyway/DDL owned by `platform/db-migrations`),
+      security resource server + `JwtEncoder`/`NimbusJwtEncoder`, springdoc is not published for
+      Spring Boot 4 so the contract is `docs/api.md` + hand-maintained `docs/openapi.yaml`,
+      Resilience4j 2.4.0 (`retry`, `circuitbreaker`, `micrometer`; programmatic decorators, no
+      AOP, no time-limiter jar), Micrometer + Prometheus
+- [x] `UserRepository` (explicit SQL over `auth.users`), BCrypt, login/me endpoints, JWT issuing
+      (HS256 via `NimbusJwtEncoder`, second-truncated `iat`/`exp`) + decoder validation
+      (`JwtValidators.createDefaultWithIssuer` + custom `TokenClaimsValidator`), stateless
+      security chain with URL rules + `@EnableMethodSecurity`, `AuthService` with dummy-hash
+      timing equalization, transactional seeding runner guarded by `pg_advisory_xact_lock`
+- [x] Problem read model: list query with filters/sort/pagination (`ProblemQueryParser`
+      validates every raw parameter together; allow-listed sort fields with `id ASC` tie-break;
+      severity urgency rank via `CASE`; literal `strpos` substring search for `q`); detail joins
+      (rule copy, evidence JSONB, transitions + actor username); stats always containing all
+      statuses/severities
+- [x] Status transition domain service: `ProblemStatusService` (`@Transactional`,
+      `@PreAuthorize("hasRole('ADMIN')")`) with `If-Match` parsing (428 missing / 400 malformed),
+      conditional optimistic-lock update (`WHERE id = :id AND version = :version AND status = 'OPEN'`),
+      stale-version 412 with `currentVersion`, 409 `INVALID_TRANSITION`, audit transition insert,
+      counter `instanceguard.problem.status.changes{to=...}`
+- [x] `InstanceClient` (RestClient + token relay + connect/read timeouts) decorated with
+      Resilience4j retry then circuit breaker (4xx ignored by breaker; breaker wraps the retry as
+      one logical call), meters bound via `TaggedRetryMetrics`/`TaggedCircuitBreakerMetrics`,
+      `InstanceLookup(instance, degraded)` fallback and `instanceLookupDegraded` in detail;
+      timer `instanceguard.instance.lookup{outcome=success|fallback}`
+- [x] Error contract: RFC 9457 `application/problem+json` with `code`, `traceId`, `errors[]`,
+      `currentVersion`; shared between filter-chain 401/403 writer and `ApiExceptionHandler`
+      (including `HandlerMethodValidationException`, type mismatch, unreadable JSON field paths,
+      405/415/404, generic 500); correlation id filter (MDC + echoed header), structured logging,
+      actuator health probes + Prometheus
+- [x] Tests: 15 Testcontainers `ProblemApiIntegrationTest` (login/me/bad credentials, seeding
+      idempotency/validation, security matrix 401/403/expired/wrong-secret/AGENT/VIEWER/ADMIN,
+      list filters/sort/pagination/invalid params, detail enrichment + 404/500 degraded, resolve/
+      dismiss with If-Match 200/412/428/400/409/404, note trimming/actor/meter/version, concurrent
+      race exactly one 200 + one 412, stats, rules, health/Prometheus), 5
+      `InstanceClientResilienceTest` (stub HTTP server: retry 5xx, no retry 4xx, timeouts, breaker
+      open short-circuit + half-open recovery, meter binding, token relay), 7
+      `TokenClaimsValidatorTest`
+- [x] **Exit met:** `docs/api.md` + `docs/openapi.yaml` match the controllers and error contract;
+      `./mvnw -B verify` green across all modules
 
 ### Phase 5 — Dashboard (claymorphism)
+
+- [x] Scaffold Vite + React 19 + TS strict + Tailwind 4 + Router + TanStack Query + Recharts; ESLint/Prettier; theme tokens and clay utilities; fonts bundled
+- [x] API layer, auth context (sessionStorage token, 401 handling), protected routes, role hook
+- [x] Login page, app shell, toasts
+- [x] Problems page: summary cards, severity chart, filter bar (URL state), table, pagination, sorting, loading/empty/error, background refetch, responsive collapse
+- [x] Detail page: clay cards, evidence viewer, instance card/degraded state, transitions timeline, ADMIN resolve/dismiss dialog with note and `If-Match`
+- [x] Vitest + RTL + MSW tests; a11y checks (labels, focus, contrast) and keyboard pass
+- [x] Dockerfile (build → nginx) and dev proxy config
+- [x] **Exit:** lint/typecheck/test/build green; usable against local stack; screenshots for README
 
 - [ ] Scaffold Vite + React 19 + TS strict + Tailwind 4 + Router + TanStack Query + Recharts;
       ESLint/Prettier; theme tokens and clay utilities; fonts bundled

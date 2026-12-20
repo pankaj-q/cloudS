@@ -87,7 +87,7 @@ docker compose run --rm migrate # applies platform/db-migrations to the compose 
 Expected: migration test proves all tables/indexes exist, seeded rules are present, and inserting a
 second OPEN problem for the same (instance, rule, dedupe_key) is rejected by the partial unique index.
 
-### Phase 2 — Ingestion service (pending)
+### Phase 2 — Ingestion service (done)
 
 ```bash
 docker compose up -d postgres rabbitmq
@@ -106,7 +106,7 @@ Expected: `202` with `status: ACCEPTED`; message visible in RabbitMQ management 
 (`http://localhost:15672`, queue `detector.events`); reposting the same `eventId` returns
 `status: DUPLICATE` and does not add a second message; without a token `401`.
 
-### Phase 3 — Detector service (pending)
+### Phase 3 — Detector service (done)
 
 ```bash
 docker compose up -d postgres rabbitmq
@@ -115,10 +115,13 @@ docker compose up -d postgres rabbitmq
 ```
 
 Expected (verified by integration tests): each scenario creates the expected problem row; a
-redelivered event creates nothing new; a malformed message appears in `detector.events.dlq`; after
-3 transient failures a message is published to the DLQ with exception headers.
+redelivered event creates nothing new; a malformed message is rejected straight to
+`detector.events.dlq` (no requeue loop); a transient failure is retried 3 times in total, then
+republished to the DLQ with exception/original-exchange headers and counted under
+`instanceguard.dlq.messages{reason="retries_exhausted"}`. Non-retryable failures are rejected
+directly (`reason="non_retryable"`).
 
-### Phase 4 — Problem API, auth, resilience (pending)
+### Phase 4 — Problem API, auth, resilience ✅
 
 ```bash
 ./mvnw -B -pl services/problem-api -am verify
@@ -135,11 +138,30 @@ curl -s -X PATCH http://localhost:8083/api/v1/problems/<id>/status \
   -H 'If-Match: "<version>"' -d '{"status":"RESOLVED","note":"Patched sshd config"}'
 ```
 
-Expected: VIEWER token gets `403` on status change; wrong `If-Match` gets `412`; invalid transition
-gets `409`; instance enrichment returns data normally and falls back to
-`"instance": null, "instanceLookupDegraded": true` when ingestion is stopped (circuit breaker opens).
+Expected (verified by `ProblemApiIntegrationTest`, `InstanceClientResilienceTest`, and
+`TokenClaimsValidatorTest`): login returns a signed JWT with `iss/sub/uid/role/iat/exp`; the
+security matrix returns `401 UNAUTHORIZED` (no/bad/expired token) and `403 FORBIDDEN`
+(AGENT on read endpoints, VIEWER on status change) as `application/problem+json`; bad credentials
+get `401 INVALID_CREDENTIALS`; list filters/sort/pagination and invalid-parameter `400` errors
+work; detail joins rule copy + evidence + transitions and enriches the instance from
+ingestion-service (token relayed), degrading to `"instance": null, "instanceLookupDegraded": true`
+on timeout/5xx/open circuit while staying `200`; status changes require `If-Match` (missing
+`428`, malformed `400`, stale `412` with `currentVersion`), reject non-OPEN problems with `409`,
+and exactly one of two concurrent PATCHes at the same version wins; stats and rules respond;
+`/actuator/health/liveness`, `/readiness`, and `/actuator/prometheus` (
+`instanceguard_instance_lookup_seconds_count`, `resilience4j_circuitbreaker*`,
+`resilience4j_retry*`) work without authentication.
 
-### Phase 5 — Dashboard (pending)
+### Phase 5 — Dashboard (claymorphism)
+
+- [x] Scaffold Vite + React 19 + TS strict + Tailwind 4 + Router + TanStack Query + Recharts; ESLint/Prettier; theme tokens and clay utilities; fonts bundled
+- [x] API layer, auth context (sessionStorage token, 401 handling), protected routes, role hook
+- [x] Login page, app shell, toasts
+- [x] Problems page: summary cards, severity chart, filter bar (URL state), table, pagination, sorting, loading/empty/error, background refetch, responsive collapse
+- [x] Detail page: clay cards, evidence viewer, instance card/degraded state, transitions timeline, ADMIN resolve/dismiss dialog with note and `If-Match`
+- [x] Vitest + RTL + MSW tests; a11y checks (labels, focus, contrast) and keyboard pass
+- [x] Dockerfile (build → nginx) and dev proxy config
+- [x] **Exit:** lint/typecheck/test/build green; usable against local stack; screenshots for README
 
 ```bash
 cd dashboard
@@ -395,8 +417,11 @@ sudo apt-get update && sudo apt-get upgrade -y     # unattended-upgrades handles
 | Phase | Status | Notes |
 |---|---|---|
 | 0 — Foundations | ✅ Complete | Wrapper, parent POM, 5 modules, contracts + 8 tests, docs, ADRs, `.env.example`, minimal service apps |
-| 1 — Data & infra | ⏳ Next | Compose dev infra + Flyway schema + migration tests |
-| 2–6 | Pending | See plan.md |
+| 1 — Data & infra | ✅ Complete | Compose dev infra (`postgres`, `rabbitmq`), Flyway schema + 5 seeded rules, migration tests, `docs/architecture.md` |
+| 2 — Ingestion | ✅ Complete | Outbox + relay, instance/event endpoints, validation, security matrix, metrics, Testcontainers tests |
+| 3 — Detector | ✅ Complete | RabbitMQ topology + DLQ, retry policy, 5 rules, idempotent processor, sliding window, metrics, Testcontainers tests |
+| 4 — Problem API | ✅ Complete | Auth (JWT + BCrypt + seeding), read API + filters/stats/rules, optimistic-locked transitions, resilient instance lookup, RFC 9457 errors, `docs/api.md` + OpenAPI, tests |
+| 5–6 | Next | Dashboard (claymorphism), simulator + full compose/observability |
 | 7 — OCI | Pending | Requires owner's OCI tenancy, `gh auth login`, optional domain |
 
-Last updated: 2026-12-20 (Phase 0).
+Last updated: 2026-12-20 (Phase 4).

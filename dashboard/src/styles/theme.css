@@ -1,0 +1,79 @@
+/* Claymorphism design tokens */
+
+/* Light theme defaults (can be switched with .dark class) */
+:root {
+  --clay-canvas: #EEF1FF;
+  --clay-surface: #F7F8FF;
+  --clay-surface-sunken: #E7EAFB;
+  --clay-ink: #1F2340;
+  --clay-ink-muted: #4D5478;
+  --clay-border: #FFFFFF80;
+  --clay-shadow-light: rgba(255,255,255,0.9);
+  --clay-shadow-dark: rgba(146,156,214,0.55);
+}
+
+/* Dark theme */
+.dark {
+  --clay-canvas: #1F2340;
+  --clay-surface: #2A2F45;
+  --clay-surface-sunken: #353B52;
+  --clay-ink: #EEF1FF;
+  --clay-ink-muted: #A0A8C0;
+  --clay-border: #FFFFFF30;
+  --clay-shadow-light: rgba(0,0,0,0.3);
+  --clay-shadow-dark: rgba(0,0,0,0.5);
+}
+
+@keyframes shimmer {
+  0% { background-position: -200% center; }
+  100% { background-position: 200% center; }
+}
+
+/* Clay utilities */
+.clay-raised {
+  box-shadow: 0 12px 24px -10px var(--clay-shadow-dark),
+              inset 4px 4px 10px var(--clay-shadow-light),
+              inset -6px -6px 14px var(--clay-shadow-dark);
+}
+
+.clay-pressed {
+  box-shadow: inset 6px 6px 12px var(--clay-shadow-dark),
+              inset -4px -4px 10px var(--clay-shadow-light);
+}
+
+.clay-inset {
+  background: var(--clay-surface-sunken);
+  box-shadow: inset 3px 3px 7px var(--clay-shadow-dark),
+              inset -3px -3px 7px var(--clay-shadow-light);
+}
+
+.clay-pill {
+  border-radius: 999px;
+}
+
+.clay-input {
+  @apply clay-inset;
+}
+
+.clay-card {
+  @apply clay-raised p-6;
+}
+
+.clay-button {
+  @apply clay-inset py-2 px-4 font-medium transition-shadow focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-offset-2 focus-visible:ring-primary-600 disabled:opacity-50 disabled:pointer-events-none;
+}
+
+/* Severity status pills */
+.status-OPEN  { background: #FFF7ED; color: #C62828; }
+.status-RESOLVED { background: #E8F5E9; color: #15803D; }
+.status-DISMISSED { background: #E2E8F0; color: #5B6178; }
+
+/* Color utilities */
+.text-critical { color: #C62828; }
+.text-high { color: #D9480F; }
+.text-medium { color: #A16207; }
+.text-low { color: #0F766E; }
+.bg-critical { background: #FDECEC; }
+.bg-high { background: #FFF1E6; }
+.bg-medium { background: #FEF7E0; }
+.bg-low { background: #E6F6F2; }

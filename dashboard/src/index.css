@@ -1,0 +1,42 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer base {
+  :root {
+    --clay-canvas: #EEF1FF;
+    --clay-surface: #F7F8FF;
+    --clay-surface-sunken: #E7EAFB;
+    --clay-ink: #1F2340;
+    --clay-ink-muted: #4D5478;
+    --clay-border: #FFFFFF80;
+    --clay-shadow-light: rgba(255,255,255,0.9);
+    --clay-shadow-dark: rgba(146,156,214,0.55);
+  }
+}
+
+@layer components {
+  .clay-raised {
+    box-shadow: 0 12px 24px -10px var(--clay-shadow-dark),
+                inset 4px 4px 10px var(--clay-shadow-light),
+                inset -6px -6px 14px var(--clay-shadow-dark);
+  }
+  .clay-pressed {
+    box-shadow: inset 6px 6px 12px var(--clay-shadow-dark),
+                inset -4px -4px 10px var(--clay-shadow-light);
+  }
+  .clay-inset {
+    background: var(--clay-surface-sunken);
+    box-shadow: inset 3px 3px 7px var(--clay-shadow-dark),
+                inset -3px -3px 7px var(--clay-shadow-light);
+  }
+  .clay-pill {
+    border-radius: var(--radius-pill);
+  }
+  .clay-input {
+    @apply clay-inset;
+  }
+  .clay-card {
+    @apply clay-raised p-6;
+  }
+}
